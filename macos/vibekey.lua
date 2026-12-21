@@ -2638,6 +2638,14 @@ function M.start()
     if event.types.flagsChanged then table.insert(listenTypes, event.types.flagsChanged) end
 
     M.tap = hs.eventtap.new(listenTypes, logged("key handling", function(ev)
+        -- F16 to F18 only count as keypad keys when hardware sent them. Other programs
+        -- press these spare keys too, for example F18 every minute to keep the Mac awake.
+        local spare = ev:getKeyCode()
+        if (spare == keyCodeMic or spare == keyCodeCross or spare == keyCodeCheck)
+            and (ev:getType() == event.types.keyDown or ev:getType() == event.types.keyUp) then
+            local pidProp = event.properties.eventSourceUnixProcessID
+            if pidProp and (ev:getProperty(pidProp) or 0) ~= 0 then return false end
+        end
         -- ✓ arrives as F18 from the keypad only. It is Return everywhere; in T3 a
         -- quick second press opens the thread list instead of a second Return.
         if keyCodeCheck and receiverMod and receiverMod.state == "mapped" and ev:getKeyCode() == keyCodeCheck

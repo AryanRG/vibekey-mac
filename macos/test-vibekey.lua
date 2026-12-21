@@ -201,6 +201,7 @@ local function makeHarness(opts)
                 properties = {
                     keyboardEventAutorepeat = 8,
                     eventSourceUserData = 42,
+                    eventSourceUnixProcessID = 41,
                 },
                 newKeyEvent = function(mods, key, down)
                     local ev = { mods = mods, key = key, down = down, props = {} }
@@ -2378,6 +2379,19 @@ do
     tap(1);tap(0.3);assert(returns(g)==2 and opens==1,"outside T3 ✓ is always Return")
     g.guard.stop()
     pass("double_check_opens_threads")
+
+    -- A keep-awake tool pressing F18 (or F16/F17) in software must never act as a keypad key.
+    g=checkRun()
+    for _,code in ipairs({79,106,64}) do for _,kind in ipairs({10,11}) do
+        local ev=g.keyEvent(kind,code,{})
+        local base=ev.getProperty
+        ev.getProperty=function(self,prop) if prop==41 then return 4321 end return base(self,prop) end
+        assert(g.keyTap(ev)==false,"software F-key must pass through")
+    end end
+    g.drainTimers()
+    assert(#g.replayedEvents==0,"software F18 must never press Return")
+    g.guard.stop()
+    pass("software_function_keys_are_not_the_keypad")
 
     -- Cite starts through T3's shortcut with the Cite box focused, never AXPress alone.
     local fx=makeCiteAndComposerWindow()

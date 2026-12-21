@@ -86,7 +86,7 @@ Vibe Key uses a single native `hs.menubar` item (`autosaveName = "VibeKey"`, com
 
 ## AU05 key mapping
 
-Hammerspoon uses macOS `hidutil` on the AU05 USB receiver only. It maps the incoming D to F16, Escape to F17 and Return to F18. This prevents a mic press from entering text and lets × work separately from keyboard Escape. T3 still receives its own guarded voice shortcut. The Mac keyboard is unaffected. While the mapping is active, reserve F16, F17 and F18 for the keypad. While macOS has a password field focused, × and ✓ do nothing.
+Hammerspoon uses macOS `hidutil` on the AU05 USB receiver only. It maps the incoming D to F16, Escape to F17 and Return to F18. This prevents a mic press from entering text and lets × work separately from keyboard Escape. T3 still receives its own guarded voice shortcut. The Mac keyboard is unaffected. While the mapping is active, F16, F17 and F18 from any physical keyboard act as keypad keys. Presses sent by software, such as a keep-awake tool, pass through untouched. While macOS has a password field focused, × and ✓ do nothing.
 
 The mapping is reapplied on receiver connection and Mac wake. The controller leaves conflicting maps alone. Check `vibeKeyGuard.selfCheck().receiverKeys` for `mapped` before relying on ×. If the controller or mapping is unavailable, the keypad may revert to its normal Escape behavior. Stopping the controller, or quitting Hammerspoon normally, removes its own mapping. After a crash the mapping stays until the receiver is unplugged. Unplugging the receiver also clears the session mapping.
 
