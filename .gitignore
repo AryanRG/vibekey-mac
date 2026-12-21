@@ -1,0 +1,7 @@
+private/
+HANDOFF.md
+macos/PLAN.md
+.DS_Store
+*.jsonl
+*.log
+*.ulanziDeckProfile
