@@ -4,9 +4,6 @@
 local M = {}
 
 local MAX_VISIBLE_ROWS = 7
-local DISCRETE_SCROLL_THRESHOLD = 1 -- one dial notch, one thread
-local CONTINUOUS_SCROLL_THRESHOLD = 18.0
-local RESIDUAL_SUPPRESS_SECONDS = 0.18
 local CACHE_FRESH_SECONDS = 30
 
 local KEY = {
@@ -23,131 +20,26 @@ local KEY = {
     F18 = 79,
 }
 
-local BADGE_COLORS = {
-    needs_input = { hex = "#F59E0B", alpha = 1.0 },
-    blocked = { hex = "#EF4444", alpha = 1.0 },
-    waiting = { hex = "#14B8A6", alpha = 1.0 },
-    finished = { hex = "#22C55E", alpha = 1.0 },
-    running = { hex = "#3B82F6", alpha = 1.0 },
-    other = { hex = "#94A3B8", alpha = 1.0 },
-}
-
-local function fallbackCompareThreadState(oldThread, freshThread)
-    local oldLabel = (oldThread and (oldThread.statusLabel or oldThread.status)) or "Unknown"
-    if freshThread == nil then
-        return "vanished", { oldLabel = oldLabel, newLabel = "Removed", resolved = false }
-    end
-    if oldThread and oldThread.threadId and freshThread.threadId
-        and oldThread.threadId ~= freshThread.threadId then
-        return "vanished", { oldLabel = oldLabel, newLabel = "Thread ID mismatch", resolved = false }
-    end
-    local newLabel = freshThread.statusLabel or freshThread.status or "Unknown"
-    local changed = (oldThread.waitingForInput == true) ~= (freshThread.waitingForInput == true)
-        or (oldThread.blockedOnThreadWait == true) ~= (freshThread.blockedOnThreadWait == true)
-        or (oldThread.status or "") ~= (freshThread.status or "")
-        or (oldThread.settled == true) ~= (freshThread.settled == true)
-        or (oldThread.archived == true) ~= (freshThread.archived == true)
-        or oldLabel ~= newLabel
-    if changed then
-        return "changed", { oldLabel = oldLabel, newLabel = newLabel, resolved = false }
-    end
-    return "ok", { oldLabel = oldLabel, newLabel = newLabel, resolved = false }
-end
-
-local function truncate(s, maxLen)
-    s = tostring(s or "")
-    if #s <= maxLen then return s end
-    return s:sub(1, math.max(1, maxLen - 1)) .. "…"
-end
-
-local function safeEventType(ev)
-    if not ev then return nil end
-    local ok, val = pcall(function() return ev:getType() end)
-    return ok and val or nil
-end
-
-local function safeKeyCode(ev)
-    if not ev then return nil end
-    local ok, val = pcall(function() return ev:getKeyCode() end)
-    return ok and val or nil
-end
-
-local function safeFlags(ev)
-    if not ev then return {} end
-    local ok, val = pcall(function() return ev:getFlags() end)
-    if ok and type(val) == "table" then return val end
-    return {}
-end
-
-local function safeIsRepeat(hs, ev)
-    if not (ev and ev.getProperty and hs and hs.eventtap and hs.eventtap.event and hs.eventtap.event.properties) then
-        return false
-    end
-    local prop = hs.eventtap.event.properties.keyboardEventAutorepeat
-    if prop == nil then return false end
-    local ok, val = pcall(function() return ev:getProperty(prop) end)
-    return ok and val ~= nil and val ~= 0
-end
-
-local function safeScrollInfo(hs, ev)
-    local isContinuous = false
-    local delta = 0
-    if not ev then return false, 0 end
-
-    if ev.getProperty and hs and hs.eventtap and hs.eventtap.event and hs.eventtap.event.properties then
-        local props = hs.eventtap.event.properties
-        if props.scrollWheelEventIsContinuous ~= nil then
-            local okC, valC = pcall(function() return ev:getProperty(props.scrollWheelEventIsContinuous) end)
-            if okC and valC and valC ~= 0 then
-                isContinuous = true
-            end
-        end
-        local deltaProp = isContinuous and props.scrollWheelEventPointDeltaAxis1 or props.scrollWheelEventDeltaAxis1
-        if deltaProp ~= nil then
-            local okD, valD = pcall(function() return ev:getProperty(deltaProp) end)
-            if okD and type(valD) == "number" then
-                delta = valD
-            end
-        end
-    end
-
-    if delta == 0 and ev.getDeltaY then
-        local ok, val = pcall(function() return ev:getDeltaY() end)
-        if ok and type(val) == "number" then
-            delta = val
-        end
-    end
-
-    return isContinuous, delta
-end
+-- Shared with the other panel. Tests supply their own copy through vkModules.
+local Overlay = (type(vkModules) == "table" and vkModules.overlay) or require("vibekey.overlay")
+local truncate, BADGE_COLORS = Overlay.truncate, Overlay.BADGE_COLORS
 
 function M.new(hs, deps)
     deps = deps or {}
     local t3 = deps.t3
     local compareThreadState = (deps.t3Mod and deps.t3Mod.compareThreadState)
         or (t3 and t3.compareThreadState)
-        or fallbackCompareThreadState
+        or Overlay.compareThreadState
     local isBusyOrOtherModal = deps.isBusyOrOtherModal or function() return false end
     local openVoiceTarget = deps.openVoiceTarget or function() end
     local onStateChange = deps.onStateChange or function() end
     local notify = deps.notify or function() end
-    local invertScroll = (deps.invertScroll == true)
     local nowFn = deps.now or function()
         if hs and hs.timer and hs.timer.secondsSinceEpoch then
             return hs.timer.secondsSinceEpoch()
         end
         return os.time()
     end
-
-    local eventTypes = (hs and hs.eventtap and hs.eventtap.event and hs.eventtap.event.types) or {
-        keyDown = 10,
-        keyUp = 11,
-        scrollWheel = 22,
-    }
-    local watcherEvents = (hs and hs.application and hs.application.watcher) or {
-        activated = 5,
-        deactivated = 6,
-    }
 
     local state = {
         open = false,
@@ -164,14 +56,9 @@ function M.new(hs, deps)
 
     local opGen = 0
     local canvas = nil
-    local tap = nil
-    local appWatcher = nil
-    local ownerBundleID = nil
-    local scrollAccumDiscrete = 0
-    local scrollAccumContinuous = 0
     local swallowKeyUpCodes = {}
-    local residualSuppressUntil = {}
-    local residualTimer = nil
+    local scroller = Overlay.newScroller(hs, { notch = 1, invert = deps.invertScroll == true })
+    local panel -- set below, once the handlers it calls exist
 
     local function currentList()
         if not state.classified then return {} end
@@ -438,106 +325,17 @@ function M.new(hs, deps)
         end)
     end
 
-    local function stopResidualTimer()
-        if residualTimer then
-            pcall(function() residualTimer:stop() end)
-            residualTimer = nil
-        end
-    end
-
-    local function stopTap()
-        if tap then
-            pcall(function() tap:stop() end)
-            tap = nil
-        end
-    end
-
-    local function stopWatchers()
-        stopResidualTimer()
-        stopTap()
-        residualSuppressUntil = {}
-        if appWatcher then
-            pcall(function() appWatcher:stop() end)
-            appWatcher = nil
-        end
-    end
-
-    local function armResidualSuppress(codes)
-        stopResidualTimer()
-        local now = nowFn()
-        for code, expiry in pairs(residualSuppressUntil) do
-            if now > expiry then
-                residualSuppressUntil[code] = nil
-            end
-        end
-        local added = false
-        if type(codes) == "table" then
-            local expiry = now + RESIDUAL_SUPPRESS_SECONDS
-            for _, code in ipairs(codes) do
-                if code ~= nil then
-                    residualSuppressUntil[code] = expiry
-                    added = true
-                end
-            end
-        end
-        if not added or not tap or not (hs and hs.timer and hs.timer.doAfter) then
-            residualSuppressUntil = {}
-            stopTap()
-            return
-        end
-        residualTimer = hs.timer.doAfter(RESIDUAL_SUPPRESS_SECONDS, function()
-            residualTimer = nil
-            if not state.open then
-                residualSuppressUntil = {}
-                stopTap()
-            else
-                local tNow = nowFn()
-                for code, expiry in pairs(residualSuppressUntil) do
-                    if tNow > expiry then
-                        residualSuppressUntil[code] = nil
-                    end
-                end
-            end
-        end)
-    end
-
-    local function consumeResidualKeyUp(ev)
-        local evType = safeEventType(ev)
-        if evType ~= eventTypes.keyUp then
-            return false
-        end
-        local keyCode = safeKeyCode(ev)
-        local expiry = keyCode ~= nil and residualSuppressUntil[keyCode] or nil
-        if expiry == nil then
-            return false
-        end
-        residualSuppressUntil[keyCode] = nil
-        return nowFn() <= expiry
-    end
-
     local function closeInternal(nextMode, suppressCodes)
         opGen = opGen + 1
-        if appWatcher then
-            pcall(function() appWatcher:stop() end)
-            appWatcher = nil
-        end
         destroyCanvas()
         state.open = false
         state.mode = nextMode or "closed"
         state.warning = nil
         state.pendingReconfirm = nil
         state.error = nil
-        scrollAccumDiscrete = 0
-        scrollAccumContinuous = 0
+        scroller.reset()
         swallowKeyUpCodes = {}
-        ownerBundleID = nil
-        if type(suppressCodes) == "table" and #suppressCodes > 0 then
-            armResidualSuppress(suppressCodes)
-        else
-            stopResidualTimer()
-            residualSuppressUntil = {}
-            stopTap()
-        end
+        panel.stop(suppressCodes)
         emitState()
     end
 
@@ -679,43 +477,20 @@ function M.new(hs, deps)
 
     local function handleScroll(ev)
         if not state.open then return false end
-        local isContinuous, delta = safeScrollInfo(hs, ev)
-        if delta == 0 then return true end
-        if invertScroll then delta = -delta end
-
-        -- Positive delta scrolls up (previous row); negative delta scrolls down (next row).
-        if isContinuous then
-            scrollAccumContinuous = scrollAccumContinuous + delta
-            if scrollAccumContinuous <= -CONTINUOUS_SCROLL_THRESHOLD then
-                scrollAccumContinuous = 0
-                stepSelection(1)
-            elseif scrollAccumContinuous >= CONTINUOUS_SCROLL_THRESHOLD then
-                scrollAccumContinuous = 0
-                stepSelection(-1)
-            end
-        else
-            scrollAccumDiscrete = scrollAccumDiscrete + delta
-            if scrollAccumDiscrete <= -DISCRETE_SCROLL_THRESHOLD then
-                scrollAccumDiscrete = 0
-                stepSelection(1)
-            elseif scrollAccumDiscrete >= DISCRETE_SCROLL_THRESHOLD then
-                scrollAccumDiscrete = 0
-                stepSelection(-1)
-            end
-        end
-
+        local dir = scroller.step(ev)
+        if dir ~= 0 then stepSelection(dir) end
         return true
     end
 
     local function handleKey(ev)
         if not state.open then
-            return consumeResidualKeyUp(ev)
+            return panel.consumeResidualKeyUp(ev)
         end
-        local evType = safeEventType(ev)
-        local keyCode = safeKeyCode(ev)
-        local flags = safeFlags(ev)
+        local evType = Overlay.eventType(ev)
+        local keyCode = Overlay.keyCode(ev)
+        local flags = Overlay.flags(ev)
 
-        if evType == eventTypes.keyUp then
+        if evType == panel.eventTypes.keyUp then
             if keyCode ~= nil and swallowKeyUpCodes[keyCode] then
                 swallowKeyUpCodes[keyCode] = nil
                 return true
@@ -723,11 +498,11 @@ function M.new(hs, deps)
             return false
         end
 
-        if evType ~= eventTypes.keyDown then
+        if evType ~= panel.eventTypes.keyDown then
             return false
         end
 
-        local isRepeat = safeIsRepeat(hs, ev)
+        local isRepeat = Overlay.isRepeat(hs, ev)
         local hasCmd = flags.cmd == true
         local hasShift = flags.shift == true
         local hasAlt = flags.alt == true
@@ -798,56 +573,13 @@ function M.new(hs, deps)
         return false
     end
 
-    local function startWatchers()
-        stopWatchers()
-        if hs and hs.application and hs.application.frontmostApplication then
-            local ok, app = pcall(hs.application.frontmostApplication)
-            if ok and app and app.bundleID then
-                ownerBundleID = app:bundleID()
-            end
-        end
-
-        if hs and hs.eventtap and hs.eventtap.new then
-            local ok, newTap = pcall(hs.eventtap.new, {
-                eventTypes.scrollWheel,
-                eventTypes.keyDown,
-                eventTypes.keyUp,
-            }, function(ev)
-                if not state.open then
-                    return consumeResidualKeyUp(ev)
-                end
-                local evType = safeEventType(ev)
-                if evType == eventTypes.scrollWheel then
-                    return handleScroll(ev)
-                end
-                return handleKey(ev)
-            end)
-            if ok and newTap then
-                tap = newTap
-                pcall(function() tap:start() end)
-            end
-        end
-
-        if hs and hs.application and hs.application.watcher and hs.application.watcher.new then
-            local ok, watcher = pcall(hs.application.watcher.new, function(_, eventType, appObj)
-                if not state.open then return end
-                local bid = nil
-                if appObj and appObj.bundleID then
-                    local bOk, bVal = pcall(function() return appObj:bundleID() end)
-                    if bOk then bid = bVal end
-                end
-                if eventType == watcherEvents.activated and ownerBundleID and bid and bid ~= ownerBundleID then
-                    cancel()
-                elseif eventType == watcherEvents.deactivated and (not ownerBundleID or bid == ownerBundleID) then
-                    cancel()
-                end
-            end)
-            if ok and watcher then
-                appWatcher = watcher
-                pcall(function() appWatcher:start() end)
-            end
-        end
-    end
+    panel = Overlay.newPanel(hs, {
+        now = nowFn,
+        isOpen = function() return state.open end,
+        onKey = handleKey,
+        onScroll = handleScroll,
+        onFocusLost = cancel,
+    })
 
     local function open(openOpts)
         openOpts = openOpts or {}
@@ -872,8 +604,7 @@ function M.new(hs, deps)
         state.warning = nil
         state.pendingReconfirm = nil
         state.error = nil
-        scrollAccumDiscrete = 0
-        scrollAccumContinuous = 0
+        scroller.reset()
         swallowKeyUpCodes = {}
 
         local usedFreshCache = false
@@ -889,7 +620,7 @@ function M.new(hs, deps)
             end
         end
 
-        startWatchers()
+        panel.start()
         emitState()
         render()
 

@@ -709,6 +709,7 @@ function M.new(hs, opts)
       state.lastError = nil
     elseif present == true and state.keypadState == "unplugged" then
       state.keypadState = "unknown"
+      readSaved()
     end
 
     if H and H.usb and H.usb.watcher and type(H.usb.watcher.new) == "function" then
@@ -723,6 +724,7 @@ function M.new(hs, opts)
           state.receiverPresent = true
           if state.keypadState == "unplugged" or state.keypadState == "error" then
             state.keypadState = "unknown"
+            readSaved() -- show the last battery reading until the next check
           end
           state.lastCheckedAt = nil
           state.lastError = nil

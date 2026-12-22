@@ -78,7 +78,10 @@ local function makeWeb(list, extraChildren, title)
 end
 
 local function loadSub(name)
-    return assert(loadfile(path .. "/vibekey/" .. name .. ".lua", "t", _G))()
+    -- Submodules get this folder's shared code, never the installed copy.
+    local overlay = assert(loadfile(path .. "/vibekey/overlay.lua", "t", _G))()
+    local env = setmetatable({ vkModules = { overlay = overlay } }, { __index = _G })
+    return assert(loadfile(path .. "/vibekey/" .. name .. ".lua", "t", env))()
 end
 
 local function makeHarness(opts)
@@ -303,7 +306,7 @@ local function makeHarness(opts)
     end
 
     return {
-        guard = guard, app = app, mic = mic, window = window,
+        guard = guard, app = app, mic = mic, window = window, teams = teams, meeting = meeting,
         clicks = clicks, alerts = alerts, replayedEvents = replayedEvents,
         activeAlertCount = activeAlertCount,
         keyTap = function(...) return keyTap(...) end,
@@ -653,6 +656,50 @@ do
     assert(hBoth.guard._test.teamsState({ ignoreOwnInputUid = "AU05-UID-1" }) == "unknown", "other active mic MUST block!")
     hBoth.guard.stop()
     pass("teams_state_own_au05_vs_other_mic")
+
+    -- The repeated Teams check skips the window search only while nothing has changed.
+    do
+        local function countSearches(h)
+            local n, search = 0, h.meeting.parameterizedAttributeValue
+            h.meeting.parameterizedAttributeValue = function(...) n = n + 1; return search(...) end
+            return function() return n end
+        end
+        local h = makeHarness({ label = "Unmute mic" })
+        local searches = countSearches(h)
+        local watch = h.guard._test.newTeamsWatch()
+        for _ = 1, 4 do local st, m = watch(); assert(st == "muted" and m == h.mic) end
+        assert(searches() == 1, "a muted call is searched once, then only its button is read")
+        h.mic.AXTitle = "Mute mic"
+        assert(watch() == "live", "unmuting must be seen on the very next check")
+        h.mic.AXTitle = "Unmute mic"
+        assert(watch() == "muted")
+        h.mic.AXTitle = "Something new"
+        assert(watch() == "unknown", "an unreadable button is never safe")
+        h.mic.AXTitle = "Unmute mic"
+        watch()
+        local before = searches()
+        watch(); assert(searches() == before)
+        h.advance(2.1); watch()
+        assert(searches() == before + 1, "it searches again every 2 seconds")
+        h.guard.stop()
+
+        local device = { inUse = function() return false end }
+        h = makeHarness({ noCall = true, inputDevices = { device } })
+        watch = h.guard._test.newTeamsWatch()
+        assert(watch() == "idle" and watch() == "idle")
+        device.inUse = function() return true end
+        assert(watch() == "unknown", "another app using a mic must be seen on the next check")
+        device.inUse = function() return false end
+        assert(watch() == "idle" and watch() == "idle")
+        h.teams.AXWindows = { h.meeting } -- an unmuted call opens
+        assert(watch() == "live", "a new Teams window must be searched at once")
+        h.guard.stop()
+
+        h = makeHarness({ closed = true })
+        assert(h.guard._test.newTeamsWatch()() == "closed")
+        h.guard.stop()
+        pass("teams_watch_catches_changes")
+    end
 
     -- 8C: voice_target removes [D] dictation, re-verifies Teams on retry & post-authorize, suppresses residual keyUp.
     local vtGuards = 0
@@ -1136,6 +1183,43 @@ do
     assert(#unread.attention == 2 and unread.attention[1].threadId == "q" and unread.attention[2].threadId == "f")
     assert(#unread.allActive == 4 and unread.allActive[1].threadId == "q", "waiting threads sort first; settled ones stay out")
     pass("t3_deeplink_classify_and_matcher")
+
+    -- Settled and snoozed threads are never read for the list; one thread is found in any state.
+    do
+        local t, stamp, queries = 1000, 900, {}
+        local fake = {
+            fs = { attributes = function() return { modification = stamp, size = 1 } end },
+            json = { decode = function() return { { threadId = "a", projectId = "p", title = "A", status = "running", settled = 0, snoozed = 0, pinned = 0, unread = 0, waiting = 0 } } end },
+            task = { new = function(_, cb, args)
+                queries[#queries + 1] = args[#args]
+                return { start = function() cb(0, "[]", ""); return true end, terminate = function() end }
+            end },
+        }
+        local dir = os.tmpname(); os.remove(dir)
+        assert(os.execute("mkdir -p '" .. dir .. "/userdata' && printf env1 > '" .. dir .. "/userdata/environment-id'"))
+        local client = T3.new(fake, { baseDir = dir, dbPath = dir .. "/db", now = function() return t end, timeoutSeconds = 0 })
+        local got
+        local function read(fn) got = nil; client[fn](function(c) got = c end) end
+
+        read("fetchIfChanged")
+        assert(#queries == 1 and got.allActive[1].threadId == "a")
+        assert(queries[1]:find("AND NOT settled AND NOT snoozed", 1, true) and not queries[1]:find("%%s\n"))
+        t = 1020; read("fetchIfChanged")
+        assert(#queries == 1 and got and client.getCached().fetchedAt == 1020, "unchanged data is not read again")
+        stamp = 1030; t = 1040; read("fetchIfChanged")
+        assert(#queries == 2, "changed data is read")
+        stamp = 1059; t = 1060; read("fetchIfChanged")
+        t = 1080; read("fetchIfChanged")
+        assert(#queries == 4, "data written a moment before a read is read again")
+        t = 1400; read("fetchIfChanged")
+        assert(#queries == 5, "a snooze can end without a write, so it still reads every few minutes")
+        t = 1401; read("fetchAllThreads")
+        assert(#queries == 6, "opening the list always reads")
+        client.refreshThread({ threadId = "it's" }, function() end)
+        assert(queries[7]:find("AND t.thread_id='it''s'", 1, true) and not queries[7]:find("NOT settled", 1, true))
+        os.execute("rm -r '" .. dir .. "'")
+        pass("t3_reads_only_open_threads_when_changed")
+    end
 
     -- Navigator: pending question resolves while selected -> blocks 1st Enter, opens on 2nd explicit Enter.
     local opened = {}
@@ -1781,6 +1865,27 @@ do
     assert(sUnp.state == "unplugged" and sUnp.wheelMismatch == false and sUnp.wheelStatus == "unplugged")
     devInst.stop()
     pass("au05_wheel_readback_states")
+
+    -- Unplugging and reconnecting the receiver keeps the last battery reading.
+    do
+        local store, usbCb = {}, nil
+        local inst = Device.new({
+            usb = {
+                attachedDevices = function() return { { vendorID = 0xfff1, productID = 0x00dd } } end,
+                watcher = { new = function(cb) usbCb = cb; return makeStub() end },
+            },
+            settings = { get = function(k) return store[k] end, set = function(k, v) store[k] = v end },
+        }, { binPath = "/fake/vk-status", fileExists = function() return true end, now = function() return devClock end })
+        inst.start()
+        inst.applyQueryResult({ receiverPresent = true, state = "awake", batteryPercent = 70, charging = false }, devClock)
+        usbCb({ vendorID = 0xfff1, productID = 0x00dd, eventType = "removed" })
+        assert(inst.getSummary(devClock).batteryPercent == nil, "unplugged receiver shows no battery")
+        usbCb({ vendorID = 0xfff1, productID = 0x00dd, eventType = "added" })
+        local s = inst.getSummary(devClock)
+        assert(s.state == "stale" and s.batteryPercent == 70, "reconnecting must restore the last reading")
+        inst.stop()
+        pass("battery_survives_receiver_reconnect")
+    end
 
     -- 9E: Static read-only safety check on vk-status.swift (zero write frames, zero heartbeat).
     local fSwift = assert(io.open(path .. "/vk-status.swift", "r"))

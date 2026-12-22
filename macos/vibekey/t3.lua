@@ -816,11 +816,13 @@ function M.new(hs, opts)
     -- One read-only query instead of one CLI process per project: about 0.05s
     -- against 7s, and no project is dropped when its CLI call times out.
     -- Capped because hs.task can stall once a child fills its 64 KB pipe.
+    -- The CASE spelling matches T3's index on open threads, so settled and snoozed
+    -- threads are skipped without reading them (0.02s instead of up to 4s).
     local THREAD_SQL = [[
-SELECT * FROM (SELECT t.thread_id AS threadId, t.project_id AS projectId, p.title AS projectName,
+SELECT t.thread_id AS threadId, t.project_id AS projectId, p.title AS projectName,
  substr(t.title,1,160) AS title, t.updated_at AS updatedAt,
- COALESCE(json_extract(t.payload_json,'$.settledOverride'),'')='settled' AS settled,
- COALESCE(json_extract(t.payload_json,'$.snoozedUntil'),'')>strftime('%Y-%m-%dT%H:%M:%fZ','now') AS snoozed,
+ COALESCE(CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.settledOverride') END,'')='settled' AS settled,
+ COALESCE(CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.snoozedUntil') END,'')>strftime('%Y-%m-%dT%H:%M:%fZ','now') AS snoozed,
  json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
  COALESCE(r.status,'idle') AS status,
  (r.completed_at IS NOT NULL AND r.completed_at>COALESCE(json_extract(t.payload_json,'$.lastVisitedAt'),'')) AS unread,
@@ -831,8 +833,9 @@ JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
 LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id=t.thread_id
  AND r.ordinal=(SELECT MAX(x.ordinal) FROM orchestration_v2_projection_runs x WHERE x.thread_id=t.thread_id)
 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
- AND json_extract(t.payload_json,'$.lineage.parentThreadId') IS NULL %s)
-ORDER BY settled, updatedAt DESC LIMIT 120;]]
+ AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.parentThreadId') END IS NULL
+ %s
+ORDER BY t.updated_at DESC LIMIT 120;]]
 
     local function encodeId(id)
         return (id:gsub("[^%w%-_%.!~%*'%(%)]", function(c) return string.format("%%%02X", c:byte()) end))
@@ -849,8 +852,10 @@ ORDER BY settled, updatedAt DESC LIMIT 120;]]
     local function queryThreads(threadId, cb)
         local env = environmentId()
         if not env then return cb(nil, "environment_id_missing") end
-        local where = threadId and ("AND t.thread_id='" .. threadId:gsub("'", "''") .. "'") or ""
-        local sql = THREAD_SQL:gsub("%%s%)", function() return where .. ")" end, 1)
+        -- One thread is looked up whatever its state, so opening it can report a change.
+        local where = threadId and ("AND t.thread_id='" .. threadId:gsub("'", "''") .. "'")
+            or "AND NOT settled AND NOT snoozed"
+        local sql = THREAD_SQL:gsub("\n %%s\n", function() return "\n " .. where .. "\n" end, 1)
         runTask(sqliteBin, { "-json", "file:" .. dbPath .. "?mode=ro", sql }, function(exitCode, stdout, stderr, err)
             if err or exitCode ~= 0 then
                 return cb(nil, err or trim(stderr))
@@ -868,15 +873,51 @@ ORDER BY settled, updatedAt DESC LIMIT 120;]]
 
     local fetchAllThreadsCLI, refreshThreadCLI
 
+    -- T3's database files as last read, or nil if one may still have been changing.
+    local readStamp = nil
+    local function databaseStamp()
+        if not (hs and hs.fs and hs.fs.attributes) then return nil end
+        local parts, newest = {}, 0
+        for _, suffix in ipairs({ "", "-wal" }) do
+            local ok, a = pcall(hs.fs.attributes, dbPath .. suffix)
+            if ok and type(a) == "table" then
+                parts[#parts + 1] = tostring(a.modification) .. ":" .. tostring(a.size)
+                newest = math.max(newest, tonumber(a.modification) or 0)
+            end
+        end
+        if #parts == 0 then return nil end
+        return table.concat(parts, "|"), newest
+    end
+
     local function fetchAllThreads(cb)
+        local stamp, newest = databaseStamp()
+        -- File times are whole seconds, so a write just now could be followed by another.
+        if stamp and nowFn() - newest < 2 then stamp = nil end
         queryThreads(nil, function(rows, err)
-            if err then return fetchAllThreadsCLI(cb) end
+            if err then
+                readStamp = nil
+                return fetchAllThreadsCLI(cb)
+            end
+            readStamp = stamp
             local classified = M.classifyThreads(rows, {})
             cache.classified = classified
             cache.fetchedAt = nowFn()
             cache.lastError = nil
             cb(classified, nil)
         end)
+    end
+
+    -- For the background refresh: does nothing while T3's data is unchanged. A snooze can
+    -- run out without a write, so it still reads every few minutes.
+    local lastReadAt = 0
+    local function fetchIfChanged(cb)
+        local t = nowFn()
+        if cache.classified and readStamp and databaseStamp() == readStamp and t - lastReadAt < 300 then
+            cache.fetchedAt = t
+            return cb(cache.classified, nil)
+        end
+        lastReadAt = t
+        fetchAllThreads(cb)
     end
 
     local function refreshThread(thread, cb)
@@ -970,7 +1011,9 @@ ORDER BY settled, updatedAt DESC LIMIT 120;]]
                                 projSucceeded = projSucceeded + 1
                                 for _, t in ipairs(tList or {}) do
                                     local key = t.threadId
-                                    if type(key) ~= "string" or key == "" then
+                                    if t.settled == true or t.snoozed == true then
+                                        -- left out, as in the query above
+                                    elseif type(key) ~= "string" or key == "" then
                                         allRaw[#allRaw + 1] = t
                                     elseif not seenIds[key] then
                                         seenIds[key] = true
@@ -1070,6 +1113,7 @@ ORDER BY settled, updatedAt DESC LIMIT 120;]]
     return {
         fetchProjects = fetchProjects,
         fetchAllThreads = fetchAllThreads,
+        fetchIfChanged = fetchIfChanged,
         refreshThread = refreshThread,
         openThread = openThread,
         getCached = getCached,

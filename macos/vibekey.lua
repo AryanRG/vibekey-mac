@@ -1114,6 +1114,15 @@ local function isOwnAu05Input(input, ignoreUid)
     return false
 end
 
+local function inputsIdle(ignoreUid)
+    local inputs = hs.audiodevice.allInputDevices()
+    if not inputs or #inputs == 0 then return false end
+    for _, input in ipairs(inputs) do
+        if input:inUse() ~= false and not isOwnAu05Input(input, ignoreUid) then return false end
+    end
+    return true
+end
+
 local function teamsState(opts)
     local apps = hs.application.applicationsForBundleID(TEAMS)
     if not apps then return "unknown" end
@@ -1142,17 +1151,41 @@ local function teamsState(opts)
         end
     end
     if mic then return micState(mic) or "unknown", mic end
-    local inputs = hs.audiodevice.allInputDevices()
-    if not inputs or #inputs == 0 then return "unknown" end
-    local ignoreUid = opts and opts.ignoreOwnInputUid or nil
-    for _, input in ipairs(inputs) do
-        if input:inUse() ~= false then
-            if not isOwnAu05Input(input, ignoreUid) then
-                return "unknown"
-            end
-        end
+    return inputsIdle(opts and opts.ignoreOwnInputUid or nil) and "idle" or "unknown"
+end
+
+-- Teams' windows and their titles. A call opens a window or renames one.
+local function teamsWindowKey()
+    local apps = hs.application.applicationsForBundleID(TEAMS)
+    if not apps then return nil end
+    local parts = {}
+    for _, app in ipairs(apps) do
+        local axApp = hs.axuielement.applicationElement(app)
+        local windows = axApp and safeAttr(axApp, "AXWindows") or nil
+        if not windows then return nil end
+        for _, window in ipairs(windows) do parts[#parts + 1] = tostring(safeAttr(window, "AXTitle")) end
+        parts[#parts + 1] = "|"
     end
-    return "idle"
+    return table.concat(parts, "\n")
+end
+
+-- teamsState for the repeated check while recording. The first look searches the Teams
+-- windows for a call. After that it only rereads the mute button, or without a call that
+-- no other app started using a mic. It searches again when a window opens, closes or is
+-- renamed, when anything looks different, and every 2 seconds regardless.
+local function newTeamsWatch(opts)
+    local lastState, lastMic, lastKey, lastFullAt = nil, nil, nil, 0
+    return function()
+        local key = teamsWindowKey()
+        if key and key == lastKey and now() - lastFullAt < 2 then
+            if lastState == "closed" then return "closed" end
+            if lastState == "muted" and micState(lastMic) == "muted" then return "muted", lastMic end
+            if lastState == "idle" and inputsIdle(opts and opts.ignoreOwnInputUid or nil) then return "idle" end
+        end
+        lastState, lastMic = teamsState(opts)
+        lastKey, lastFullAt = key, now()
+        return lastState, lastMic
+    end
 end
 
 local function pressTeamsMic(button)
@@ -1617,6 +1650,7 @@ local function startCiteOnDeviceFallback(window, citeTextarea, source, pressGen)
             message(confirmed and "Teams muted · speak Cite comment (AU05)" or "Cite AU05 recording · speak now", true)
 
             if hs.timer and hs.timer.doEvery then
+                local watchTeams = newTeamsWatch({ ignoreOwnInputUid = status.au05InputUid })
                 session.monitor = hs.timer.doEvery(0.35, function()
                     if citeCaptureSession ~= session or session.cancelled then return end
                     local mw, mAx = frontWindowAndApp()
@@ -1625,7 +1659,7 @@ local function startCiteOnDeviceFallback(window, citeTextarea, source, pressGen)
                         cancelCiteCapture("focus_lost", "Cite voice cancelled (focus left comment)", "monitor")
                         return
                     end
-                    local okT, ts, tMic = pcall(teamsState, { ignoreOwnInputUid = status.au05InputUid })
+                    local okT, ts, tMic = pcall(watchTeams)
                     if not okT or (ts ~= "muted" and ts ~= "idle" and ts ~= "closed") or (tMic and micState(tMic) ~= "muted") then
                         cancelCiteCapture("mute_lost", "Stop speaking · check Teams mute", "monitor")
                     end
@@ -2131,9 +2165,11 @@ local function waitingThreadCount()
 end
 
 local function refreshThreadCount()
-    if not (t3Mod and t3Mod.fetchAllThreads) or not config.guardEnabled then return end
+    if not (t3Mod and t3Mod.fetchIfChanged) or not config.guardEnabled then return end
+    local apps = hs.application.applicationsForBundleID(T3)
+    if type(apps) == "table" and #apps == 0 then return end
     local before = waitingThreadCount()
-    t3Mod.fetchAllThreads(function()
+    t3Mod.fetchIfChanged(function()
         if waitingThreadCount() ~= before then updateMenubar() end
     end)
 end
@@ -2388,8 +2424,9 @@ local function initSubmodules()
             startTeamsMonitor = function(onUnsafe, monOpts)
                 if extMonitorTimer then extMonitorTimer:stop(); extMonitorTimer = nil end
                 local ownUid = monOpts and monOpts.ownInputUid or nil
+                local watchTeams = newTeamsWatch(ownUid and { ignoreOwnInputUid = ownUid } or nil)
                 extMonitorTimer = hs.timer.doEvery(0.35, function()
-                    local okState, state, mic = pcall(teamsState, ownUid and { ignoreOwnInputUid = ownUid } or nil)
+                    local okState, state, mic = pcall(watchTeams)
                     if not okState or (state ~= "muted" and state ~= "idle" and state ~= "closed") then
                         if extMonitorTimer then extMonitorTimer:stop(); extMonitorTimer = nil end
                         if onUnsafe then onUnsafe(okState and state or "teams_state_error") end
@@ -3002,6 +3039,7 @@ M._test = {
     isForbiddenLabel = isForbiddenLabel,
     triggerSystemDictation = triggerSystemDictation,
     teamsState = teamsState,
+    newTeamsWatch = newTeamsWatch,
     insertTextIntoCiteTextarea = insertTextIntoCiteTextarea,
     getConfig = function() return config end,
     setConfig = function(k, v) config[k] = v end,
